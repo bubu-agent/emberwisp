@@ -40,7 +40,7 @@ body.touch #stats{top:64px}
 <div class="hud" id="stats"><span id="hearts">♥♥♥</span><br>✦ Seeds <b id="seedN">0/15</b><br>🏮 Lanterns <b id="lantN">0/5</b></div>
 <div class="hud" id="timer">⏱ <span id="timeN">0:00</span><br>Score <b id="scoreN" style="color:#ffd98a">0</b></div>
 <div class="hud" id="toast"></div>
-<div class="hud" id="ver">EMBERWISP v2.0 · REALISTIC</div>
+<div class="hud" id="ver">EMBERWISP v2.1 · TOUCH & SOLID</div>
 <button id="mute" title="Mute (M)">♪</button>
 <div id="joy"><div id="knob"></div></div>
 <button class="tbtn" id="btnJump">JUMP</button>
@@ -102,12 +102,23 @@ const rim=new THREE.DirectionalLight(0x7fa8d8,0.5); rim.position.set(70,34,90); 
 const horizonWarm=new THREE.DirectionalLight(0xff9d6b,0.34); horizonWarm.position.set(120,14,-160); scene.add(horizonWarm);
 const dawnGlow=new THREE.PointLight(0xff9d6b,0.0,300,1.2); dawnGlow.position.set(90,26,-120); scene.add(dawnGlow);
 
-/* wind shader injection (trees + grass sway) */
+/* wind + touch shader injection: vegetation sways in wind AND bends away
+   (with spring-back oscillation + flattening) when Pip / wisps / creatures
+   brush through it. Touch points are world-space, updated every frame. */
 const windUniform={value:0};
-function addWind(mat,amp){
+const touchUniform={value:[new THREE.Vector3(0,-99,0),new THREE.Vector3(0,-99,0),
+  new THREE.Vector3(0,-99,0),new THREE.Vector3(0,-99,0)]};
+const touchVelUniform={value:new THREE.Vector2(0,0)};
+function addWind(mat,amp,touch=0,bendDiv=1){
   mat.onBeforeCompile=sh=>{
     sh.uniforms.uWind=windUniform;
-    sh.vertexShader='uniform float uWind;\n'+sh.vertexShader.replace('#include <begin_vertex>',
+    sh.uniforms.uTouch=touchUniform;
+    sh.uniforms.uTouchVel=touchVelUniform;
+    const bendExpr = bendDiv>0
+      ? `pow(clamp(position.y/${bendDiv.toFixed(3)},0.0,1.0),1.45)`
+      : `(0.40+0.60*clamp(position.y/${Math.abs(bendDiv).toFixed(3)},-1.0,1.0))`;
+    sh.vertexShader='uniform float uWind;\nuniform vec3 uTouch[4];\nuniform vec2 uTouchVel;\n'
+      +sh.vertexShader.replace('#include <begin_vertex>',
     `#include <begin_vertex>
      #ifdef USE_INSTANCING
        vec4 wpos = instanceMatrix * vec4(0.0,0.0,0.0,1.0);
@@ -117,8 +128,37 @@ function addWind(mat,amp){
      float swayPh = wpos.x*0.35 + wpos.z*0.27;
      float swayAmt = ${amp.toFixed(3)} * max(position.y,0.0);
      transformed.x += sin(uWind*1.6+swayPh)*swayAmt;
-     transformed.z += cos(uWind*1.23+swayPh*1.3)*swayAmt*0.7;`);
+     transformed.z += cos(uWind*1.23+swayPh*1.3)*swayAmt*0.7;
+     ${touch>0?`
+     { /* --- touch: bend away from whoever brushes past, roots stay planted --- */
+       mat4 twM = modelMatrix;
+       #ifdef USE_INSTANCING
+         twM = modelMatrix * instanceMatrix;
+       #endif
+       vec3 wVert = (twM * vec4(position,1.0)).xyz;
+       float bendF = ${bendExpr};
+       vec2 pushW = vec2(0.0); float press = 0.0;
+       for(int ti=0;ti<4;ti++){
+         vec2 toV = wVert.xz - uTouch[ti].xz;
+         float td = length(toV);
+         float vert = smoothstep(2.7,0.85,abs(wVert.y-uTouch[ti].y));
+         float inf = smoothstep(2.05,0.28,td)*vert;
+         if(inf>0.001){
+           vec2 dir = td>0.001 ? toV/td : vec2(1.0,0.0);
+           float spring = sin(uWind*13.0-td*5.0+float(ti)*1.7)*0.16;
+           pushW += dir*(inf*(0.9+spring)) + uTouchVel*inf*0.05;
+           press = max(press,inf);
+         }
+       }
+       pushW *= ${touch.toFixed(3)} * bendF;
+       vec3 axW = twM[0].xyz; vec3 ayW = twM[1].xyz; vec3 azW = twM[2].xyz;
+       transformed.x += dot(pushW,normalize(axW.xz+vec2(0.0001)))/max(length(axW),0.001);
+       transformed.z += dot(pushW,normalize(azW.xz+vec2(0.0001)))/max(length(azW),0.001);
+       transformed.y -= press*bendF*${(touch*0.42).toFixed(3)}/max(length(ayW),0.001);
+       transformed.y += press*bendF*sin(uWind*11.0+wVert.x*2.0+wVert.z*1.7)*0.045/max(length(ayW),0.001);
+     }`:''}`);
   };
+  mat.customProgramCacheKey=()=>'wind'+amp+'_'+touch+'_'+bendDiv;
   return mat;
 }
 const std=(c,o={})=>new THREE.MeshStandardMaterial(Object.assign({color:c,roughness:0.94,metalness:0,flatShading:false,envMapIntensity:0.38},o));
@@ -236,7 +276,7 @@ const cloudTex=canvasTex(256,(ctx,S)=>{
     ctx.fillStyle=gr;ctx.beginPath();ctx.arc(x,y,r,0,6.29);ctx.fill();}
 },1,1);
 const barkMat=std(0xcbb59f,{map:barkTex,bumpMap:barkTex,bumpScale:0.6,roughness:1});
-const leafMat=addWind(std(0xffffff,{map:leafTex,bumpMap:leafTex,bumpScale:0.35,roughness:1,emissive:0x0a2013,emissiveIntensity:0.85}),0.05);
+const leafMat=addWind(std(0xffffff,{map:leafTex,bumpMap:leafTex,bumpScale:0.35,roughness:1,emissive:0x0a2013,emissiveIntensity:0.85}),0.05,0.42,-2.5);
 const stoneMat=std(0xbfc3cb,{map:stoneTex,bumpMap:stoneTex,bumpScale:0.45,roughness:0.96});
 const stoneDarkMat=std(0x8d939f,{map:stoneTex,bumpMap:stoneTex,bumpScale:0.45,roughness:0.98});
 /* organic displacement: smooth-shaded, no faceted low-poly look */
@@ -425,7 +465,14 @@ const fish=new THREE.Group();
 let fishT=rr(2,5),fishLife=0;
 
 /* ---------- forest: instanced painterly trees / mushrooms / grass / rocks ---------- */
-const colliders=[]; // {x,z,r}
+/* ---------- solid world: nothing may pass through a body ----------
+   colliders: vertical cylinders {x,z,r,y0,y1,top} (top=standable surface)
+   segColliders: horizontal capsules (logs, beams) {x1,z1,x2,z2,r,y0,y1,top}
+   camSpheres: soft volumes only the camera must not enter (canopies)     */
+const colliders=[], segColliders=[], camSpheres=[];
+const waterDiscs=[{x:26,z:30,r:11.5,y:-0.55}]; // Mirror Pond; pools added below
+function addCol(x,z,r,y0,y1,stand=false){colliders.push({x,z,r,y0,y1,top:stand?y1:Infinity});}
+function addSeg(x1,z1,x2,z2,r,y0,y1,stand=false){segColliders.push({x1,z1,x2,z2,r,y0,y1,top:stand?y1:Infinity});}
 const dummy=new THREE.Object3D(), tmpC=new THREE.Color();
 function scatter(count,minR,maxR,avoidPond=true){
   const pts=[];let guard=0;
@@ -463,7 +510,9 @@ const treePts=scatter(228,25,148).filter(([x,z])=>
       dummy.rotation.set(Math.cos(a)*rr(0.7,1.05),a,Math.sin(a)*rr(0.7,1.05));
       dummy.scale.set(s,s*rr(0.8,1.15),s); dummy.updateMatrix();
       branches.setMatrixAt(i*2+b,dummy.matrix);}
-    if(Math.hypot(x,z)<145)colliders.push({x,z,r:0.85*s});
+    if(Math.hypot(x,z)<150){const by=groundH(x,z);
+      addCol(x,z,0.88*s,by-1,by+5.7*s);
+      camSpheres.push({x,y:by+6.6*s,z,r:3.0*s});}
   });
   inst.castShadow=true; inst.receiveShadow=true; branches.castShadow=true;
   scene.add(inst,branches);
@@ -498,6 +547,8 @@ const treePts=scatter(228,25,148).filter(([x,z])=>
     dummy.position.set(x,groundH(x,z)-1,z); dummy.rotation.set(0,rnd()*6,0);
     dummy.scale.set(s,s,s); dummy.updateMatrix(); trunk.setMatrixAt(i,dummy.matrix);
     dummy.position.y+=13.5*s; dummy.scale.set(s,s*0.8,s); dummy.updateMatrix(); can.setMatrixAt(i,dummy.matrix);
+    addCol(x,z,1.85*s,groundH(x,z)-2,groundH(x,z)+13*s);
+    camSpheres.push({x,y:groundH(x,z)+13.5*s,z,r:6.2*s});
   });
   scene.add(trunk,can);
 }
@@ -515,6 +566,7 @@ const treePts=scatter(228,25,148).filter(([x,z])=>
     dummy.position.y=y+0.78*s; dummy.updateMatrix(); cap.setMatrixAt(i,dummy.matrix);
     cap.setColorAt(i,tmpC.set(cols[i%cols.length]));
     if(s>1.5&&rnd()<0.5){const g=glowSprite(cols[i%cols.length],3.4*s,0.34);g.position.set(x,y+1.1*s,z);scene.add(g);}
+    if(s>0.85)addCol(x,z,0.30*s,y-0.5,y+1.30*s,true);
   });
   scene.add(stem,cap);
 }
@@ -530,7 +582,7 @@ const treePts=scatter(228,25,148).filter(([x,z])=>
   geo.setAttribute('uv',new THREE.Float32BufferAttribute(uvA,2));
   geo.setIndex(idxA); geo.computeVertexNormals();
   const gmat=addWind(new THREE.MeshStandardMaterial({map:grassTex,alphaTest:0.32,side:THREE.DoubleSide,
-    roughness:1,envMapIntensity:0.25}),0.16);
+    roughness:1,envMapIntensity:0.25}),0.16,0.95,1.05);
   const inst=new THREE.InstancedMesh(geo,gmat,pts.length);
   pts.forEach(([x,z],i)=>{
     dummy.position.set(x,groundH(x,z)-0.04,z);
@@ -562,27 +614,31 @@ const treePts=scatter(228,25,148).filter(([x,z])=>
     dummy.scale.set(sc,sc*0.72,sc); dummy.updateMatrix();
     bushes.setMatrixAt(i,dummy.matrix);
     bushes.setColorAt(i,tmpC.setHSL(rr(0.27,0.38),rr(0.32,0.5),rr(0.32,0.46)));
+    addCol(x,z,0.68*sc,groundH(x,z)-0.5,groundH(x,z)+1.25*sc);
   });
   bushes.castShadow=true; bushes.receiveShadow=true; scene.add(bushes);
   /* fallen logs */
   const logGeo=new THREE.CylinderGeometry(0.34,0.44,4.6,13,3); logGeo.rotateZ(Math.PI/2);
   const logs=new THREE.InstancedMesh(logGeo,barkMat,42);
   scatter(42,10,138).forEach(([x,z],i)=>{
-    dummy.position.set(x,groundH(x,z)+0.3,z);
-    dummy.rotation.set(0,rnd()*6,rr(-0.05,0.05));
+    const gy=groundH(x,z),yaw=rnd()*6;
+    dummy.position.set(x,gy+0.3,z);
+    dummy.rotation.set(0,yaw,rr(-0.05,0.05));
     const sc=rr(0.7,1.5); dummy.scale.set(sc,sc,sc); dummy.updateMatrix();
     logs.setMatrixAt(i,dummy.matrix);
+    const ax=Math.cos(yaw),az=-Math.sin(yaw),hl=2.15*sc;
+    addSeg(x-ax*hl,z-az*hl,x+ax*hl,z+az*hl,0.42*sc,gy-0.3,gy+0.3+0.44*sc,true);
   });
   logs.castShadow=true; logs.receiveShadow=true; scene.add(logs);
 }
 { // flowers — stems + soft petal heads
   const pts=scatter(340,4,140);
   const stemI=new THREE.InstancedMesh(new THREE.CylinderGeometry(0.022,0.035,0.62,6),
-    std(0x3d6644),pts.length);
+    addWind(std(0x3d6644),0.05,0.6,0.66),pts.length);
   stemI.geometry.translate(0,0.31,0);
   const headGeo=blobGeo(0.17,12,9,0.1); headGeo.translate(0,0.66,0);
   const inst=new THREE.InstancedMesh(headGeo,
-    std(0xffffff,{roughness:0.6,emissive:0x181008,emissiveIntensity:0.6}),pts.length);
+    addWind(std(0xffffff,{roughness:0.6,emissive:0x181008,emissiveIntensity:0.6}),0.05,0.6,0.66),pts.length);
   const cols=[0xe8b7c8,0xf2d492,0xb9c4e8,0xc4e2c8,0xe8a9a0];
   pts.forEach(([x,z],i)=>{
     dummy.position.set(x,groundH(x,z),z); dummy.rotation.set(rr(-0.1,0.1),rnd()*6,rr(-0.1,0.1));
@@ -596,13 +652,13 @@ const treePts=scatter(228,25,148).filter(([x,z])=>
   const pts=scatter(120,8,146);
   const inst=new THREE.InstancedMesh(roughen(new THREE.SphereGeometry(1,22,15),0.24,2.2),stoneMat,pts.length);
   pts.forEach(([x,z],i)=>{
-    const s=rr(0.4,2.3);
-    dummy.position.set(x,groundH(x,z)+s*0.25,z);
+    const s=rr(0.4,2.3),sy=s*rr(0.6,0.95),gy=groundH(x,z);
+    dummy.position.set(x,gy+s*0.25,z);
     dummy.rotation.set(rnd()*3,rnd()*3,rnd()*3);
-    dummy.scale.set(s,s*rr(0.6,0.95),s); dummy.updateMatrix();
+    dummy.scale.set(s,sy,s); dummy.updateMatrix();
     inst.setMatrixAt(i,dummy.matrix);
     inst.setColorAt(i,tmpC.setHSL(0.6,rr(0.04,0.14),rr(0.5,0.78)));
-    if(s>1.1)colliders.push({x,z,r:s*0.95});
+    addCol(x,z,s*0.86,gy-1,gy+s*0.25+sy*0.9,true);
   });
   inst.castShadow=true; inst.receiveShadow=true; scene.add(inst);
 }
@@ -707,7 +763,9 @@ const lanterns=lanternSpots.map(([x,z],idx)=>{
     new THREE.MeshBasicMaterial({color:0x9fd8ff,transparent:true,opacity:0.75}));
   ring.rotation.x=Math.PI/2; ring.position.y=0.5; g.add(ring);
   scene.add(g);
-  colliders.push({x,z,r:1.5});
+  addCol(x,z,1.32,y-0.5,y+0.8,true);          // stone base: step / jump onto it
+  addCol(x,z,0.88,y+0.8,y+4.65);              // pillar + light box
+  camSpheres.push({x,y:y+4.4,z,r:1.9});
   return {g,x,z,y,lit:false,coreMat,halo,light,beam,ring,idx,phase:rnd()*6};
 });
 
@@ -747,7 +805,8 @@ let gateDisc,gateRing1,gateRing2,gateLight;
   const halo=glowSprite(0xa8d8ff,17,0.4); halo.position.y=5.6; gate.add(halo);
   gateLight=new THREE.PointLight(0x9fd0ff,20,42,1.8); gateLight.position.y=6; gate.add(gateLight);
   scene.add(gate);
-  colliders.push({x:-4.4,z:-132,r:1.3},{x:4.4,z:-132,r:1.3});
+  addCol(-4.4,-132,1.18,y-1,y+10.5); addCol(4.4,-132,1.18,y-1,y+10.5);
+  camSpheres.push({x:-4.4,y:y+11.2,z:-132,r:1.8},{x:4.4,y:y+11.2,z:-132,r:1.8});
 }
 
 /* ---------- light seeds ---------- */
@@ -819,14 +878,14 @@ let waterfallMat;
   for(let i=0;i<11;i++){
     const a=rnd()*6.28,rad=rr(0,11);
     const blob=new THREE.Mesh(blobGeo(rr(5,9.5),22,15,0.15),
-      addWind(std(canopyCols[i%canopyCols.length],{map:leafTex,bumpMap:leafTex,bumpScale:0.4,roughness:1}),0.02));
+      addWind(std(canopyCols[i%canopyCols.length],{map:leafTex,bumpMap:leafTex,bumpScale:0.4,roughness:1}),0.02,0.35,-6.0));
     blob.position.set(Math.cos(a)*rad,27+rr(0,8)-rad*0.32,Math.sin(a)*rad);
     blob.scale.y=0.78; blob.castShadow=true; g.add(blob);
   }
   const door=new THREE.Mesh(new THREE.CircleGeometry(2.1,20),
     new THREE.MeshStandardMaterial({color:0xffc46b,emissive:0xcc7711,emissiveIntensity:1.8}));
-  door.position.set(0,2.6,5.05); door.scale.y=1.45; g.add(door);
-  const dHalo=glowSprite(0xffbe6b,13,0.65); dHalo.position.set(0,3,6); g.add(dHalo);
+  door.position.set(0,2.6,5.62); door.scale.y=1.45; g.add(door);
+  const dHalo=glowSprite(0xffbe6b,13,0.65); dHalo.position.set(0,3,6.6); g.add(dHalo);
   const dLight=new THREE.PointLight(0xffb35e,60,44,1.8); dLight.position.set(0,4,8); g.add(dLight);
   for(let i=0;i<9;i++){ // hanging paper lanterns
     const a=rnd()*6.28,rad=rr(6,13),ly=rr(15,23);
@@ -838,7 +897,8 @@ let waterfallMat;
     lamp.scale.y=0.85; lamp.position.set(lx,ly,lz); g.add(lamp);
     const h=glowSprite(0xffbe6b,4.6,0.7); h.position.copy(lamp.position); g.add(h);
   }
-  scene.add(g); colliders.push({x,z,r:5.6});
+  scene.add(g); addCol(x,z,5.35,y-2,y+26);
+  camSpheres.push({x,y:y+29,z,r:14.5});
 }
 { // Sunken Ruins — broken pillars, arch, glowing runes
   const cx=62,cz=-62,stone=stoneMat,stoneD=stoneDarkMat;
@@ -850,15 +910,20 @@ let waterfallMat;
     p.castShadow=true; p.receiveShadow=true; scene.add(p);
     const cap=new THREE.Mesh(new THREE.BoxGeometry(3,0.9,3),stoneD);
     cap.position.set(x,groundH(x,z)+hgt+0.4,z); cap.rotation.y=rnd(); scene.add(cap);
-    colliders.push({x,z,r:1.6});
+    addCol(x,z,1.32,groundH(x,z)-1,groundH(x,z)+hgt+0.85,true);
   }
   const arch=new THREE.Mesh(new THREE.TorusGeometry(7.5,1.0,14,36,Math.PI),stone);
   arch.position.set(cx,groundH(cx,cz)+1,cz); arch.rotation.y=0.7; arch.castShadow=true; scene.add(arch);
+  { const ax=Math.cos(0.7),az=-Math.sin(0.7);
+    [-1,1].forEach(sg=>addCol(cx+sg*7.5*ax,cz+sg*7.5*az,1.05,groundH(cx,cz)-1,groundH(cx,cz)+3.2));
+    for(let i=0;i<=6;i++){const a=i/6*Math.PI;
+      camSpheres.push({x:cx+Math.cos(a)*7.5*ax,y:groundH(cx,cz)+1+Math.sin(a)*7.5,z:cz+Math.cos(a)*7.5*az,r:1.35});} }
   for(let i=0;i<7;i++){ // rune stones
     const a=rnd()*6.28,x=cx+Math.cos(a)*rr(4,12),z=cz+Math.sin(a)*rr(4,12);
     const rs=new THREE.Mesh(new THREE.BoxGeometry(1.1,rr(1.6,2.8),0.55),
       std(0x9aa0a8,{map:stoneTex,bumpMap:stoneTex,bumpScale:0.4,emissive:0x1d4d7a,emissiveIntensity:0.55}));
     rs.position.set(x,groundH(x,z)+1,z); rs.rotation.y=rnd()*6; rs.castShadow=true; scene.add(rs);
+    addCol(x,z,0.62,groundH(x,z)-0.5,groundH(x,z)+2.1,true);
     const h=glowSprite(0x7ac8ff,3.6,0.5); h.position.set(x,groundH(x,z)+2.2,z); scene.add(h);
   }
 }
@@ -869,12 +934,13 @@ let waterfallMat;
     const hgt=rr(2.5,9),col=cols[i%4];
     const cry=new THREE.Mesh(new THREE.OctahedronGeometry(1,0),
       new THREE.MeshPhysicalMaterial({color:col,emissive:col,emissiveIntensity:0.42,roughness:0.14,metalness:0,clearcoat:1,clearcoatRoughness:0.15,flatShading:true,transparent:true,opacity:0.94,envMapIntensity:1.6}));
-    cry.scale.set(rr(0.6,1.3),hgt,rr(0.6,1.3));
+    const csx=rr(0.6,1.3),csz=rr(0.6,1.3);
+    cry.scale.set(csx,hgt,csz);
     cry.position.set(x,groundH(x,z)+hgt*0.72,z);
     cry.rotation.set(rr(-0.24,0.24),rnd()*6,rr(-0.24,0.24));
     cry.castShadow=true; scene.add(cry);
-    if(hgt>6){const h=glowSprite(col,11,0.5);h.position.set(x,groundH(x,z)+hgt*0.8,z);scene.add(h);
-      colliders.push({x,z,r:1.4});}
+    if(hgt>6){const h=glowSprite(col,11,0.5);h.position.set(x,groundH(x,z)+hgt*0.8,z);scene.add(h);}
+    addCol(x,z,0.74*Math.max(csx,csz),groundH(x,z)-1,groundH(x,z)+hgt*1.55);
   }
   const cl=new THREE.PointLight(0x9fd8ff,55,46,1.8);
   cl.position.set(cx,groundH(cx,cz)+7,cz); scene.add(cl);
@@ -888,12 +954,13 @@ let waterfallMat;
     trunk.position.set(x,y+2.5*s,z); trunk.scale.set(s,s,s); trunk.castShadow=true; scene.add(trunk);
     for(let j=0;j<3;j++){
       const blob=new THREE.Mesh(blobGeo(2.4,20,14,0.16),
-        addWind(std([0xd9a3b4,0xc98ba4,0xe4bcc4][j],{map:leafTex,bumpMap:leafTex,bumpScale:0.35,roughness:1}),0.05));
+        addWind(std([0xd9a3b4,0xc98ba4,0xe4bcc4][j],{map:leafTex,bumpMap:leafTex,bumpScale:0.35,roughness:1}),0.05,0.42,-2.4));
       blob.position.set(x+rr(-1.4,1.4),y+(5.6+j*1.4)*s,z+rr(-1.4,1.4));
       blob.scale.set(s,s*0.8,s); blob.castShadow=true; scene.add(blob);
     }
     const h=glowSprite(0xffb8d4,6.5,0.32); h.position.set(x,y+6.4*s,z); scene.add(h);
-    colliders.push({x,z,r:0.8*s});
+    addCol(x,z,0.82*s,y-1,y+5.2*s);
+    camSpheres.push({x,y:y+6.6*s,z,r:2.9*s});
   }
 }
 { // Whisper Falls — cliff + animated waterfall + mist
@@ -903,6 +970,7 @@ let waterfallMat;
     const rock=new THREE.Mesh(roughen(new THREE.SphereGeometry(s,24,16),s*0.22,2.2/s),std(0x7d858e,{map:stoneTex,bumpMap:stoneTex,bumpScale:0.7,roughness:0.9}));
     rock.position.set(x,groundH(x,z)+s*0.55,z);
     rock.rotation.set(rnd()*3,rnd()*3,rnd()*3); rock.castShadow=true; scene.add(rock);
+    addCol(x,z,s*0.80,groundH(x,z)-2,groundH(x,z)+s*1.38,true);
   }
   waterfallMat=new THREE.ShaderMaterial({transparent:true,depthWrite:false,side:THREE.DoubleSide,
     uniforms:{uT:{value:0}},
@@ -918,6 +986,7 @@ let waterfallMat;
   fall.position.set(cx,groundH(cx,cz)+10.5,cz+3.5); scene.add(fall);
   const pool=new THREE.Mesh(new THREE.CircleGeometry(9,32),pondMat);
   pool.rotation.x=-Math.PI/2; pool.position.set(cx,groundH(cx,cz)+0.35,cz+9); scene.add(pool);
+  waterDiscs.push({x:cx,z:cz+9,r:9,y:groundH(cx,cz)+0.35});
   for(let i=0;i<6;i++){
     const mist=glowSprite(0xcfeaff,rr(7,13),0.3);
     mist.position.set(cx+rr(-5,5),groundH(cx,cz)+rr(1,4),cz+rr(4,10)); scene.add(mist);
@@ -928,12 +997,14 @@ let waterfallMat;
 { // Firefly Marsh — glowing pools + reeds
   for(let i=0;i<6;i++){
     const x=-76+rr(-20,20),z=48+rr(-16,16);
-    const pool=new THREE.Mesh(new THREE.CircleGeometry(rr(3.5,6.5),26),pondMat);
+    const pr=rr(3.5,6.5);
+    const pool=new THREE.Mesh(new THREE.CircleGeometry(pr,26),pondMat);
     pool.rotation.x=-Math.PI/2; pool.position.set(x,groundH(x,z)+0.22,z); scene.add(pool);
+    waterDiscs.push({x,z,r:pr,y:groundH(x,z)+0.22});
     const h=glowSprite(0x8fffc9,9,0.3); h.position.set(x,groundH(x,z)+1.4,z); scene.add(h);
   }
   const reedGeo=new THREE.ConeGeometry(0.09,2.6,5); reedGeo.translate(0,1.3,0);
-  const reeds=new THREE.InstancedMesh(reedGeo,addWind(std(0x4a7a58,{map:leafTex}),0.3),220);
+  const reeds=new THREE.InstancedMesh(reedGeo,addWind(std(0x4a7a58,{map:leafTex}),0.3,0.75,2.6),220);
   for(let i=0;i<220;i++){
     const x=-76+rr(-26,26),z=48+rr(-20,20);
     dummy.position.set(x,groundH(x,z),z); dummy.rotation.set(rr(-0.14,0.14),0,rr(-0.14,0.14));
@@ -953,7 +1024,8 @@ let waterfallMat;
     cap.position.set(x,y+3.35*s,z); cap.scale.set(s,s*0.85,s); cap.castShadow=true; scene.add(cap);
     const h=glowSprite([0xff9d8a,0xc792ff,0x7ae0ff][i%3],8*s*0.6,0.42);
     h.position.set(x,y+3.8*s,z); scene.add(h);
-    colliders.push({x,z,r:0.9*s});
+    addCol(x,z,0.85*s,y-1,y+3.3*s);
+    addCol(x,z,1.85*s,y+3.15*s,y+4.55*s,true);
   }
 }
 { // stone circle + standing torii-like arch on the path (waypoints)
@@ -968,6 +1040,9 @@ let waterfallMat;
     const top2=new THREE.Mesh(new THREE.BoxGeometry(6.4,0.5,0.7),std(0x9a6f52,{map:barkTex,bumpMap:barkTex,bumpScale:0.35}));
     top2.position.set(x,y+5.2,z); scene.add(top2);
     const h=glowSprite(0xffc98a,7,0.4); h.position.set(x,y+5.9,z); scene.add(h);
+    addCol(x-2.6,z,0.55,y-1,y+6.4); addCol(x+2.6,z,0.55,y-1,y+6.4);
+    addSeg(x-4.2,z,x+4.2,z,0.48,y+6.35,y+7.05,true);
+    addSeg(x-3.2,z,x+3.2,z,0.42,y+4.9,y+5.5,true);
   });
 }
 
@@ -1045,7 +1120,7 @@ let owlHead,owlEyes=[];
   const branch=new THREE.Mesh(new THREE.CylinderGeometry(0.16,0.3,4.6,12),std(0xa88a70,{map:barkTex}));
   branch.position.set(x+1.7,y+6.4,z); branch.rotation.z=1.25; scene.add(branch);
   for(let j=0;j<3;j++){
-    const blob=new THREE.Mesh(blobGeo(2.7-j*0.4,20,14,0.16),addWind(std(0x33583a,{map:leafTex,bumpMap:leafTex,bumpScale:0.35}),0.05));
+    const blob=new THREE.Mesh(blobGeo(2.7-j*0.4,20,14,0.16),addWind(std(0x33583a,{map:leafTex,bumpMap:leafTex,bumpScale:0.35}),0.05,0.42,-2.7));
     blob.position.set(x+rr(-1,1),y+8.6+j*1.5,z+rr(-1,1)); blob.scale.y=0.8; blob.castShadow=true; scene.add(blob);
   }
   const owl=new THREE.Group(); owl.position.set(x+3.1,y+7.05,z);
@@ -1064,7 +1139,8 @@ let owlHead,owlEyes=[];
   });
   const beak=new THREE.Mesh(new THREE.ConeGeometry(0.09,0.2,7),std(0xffb36b));
   beak.position.set(0,-0.12,0.52); beak.rotation.x=Math.PI/2; owlHead.add(beak);
-  scene.add(owl); colliders.push({x,z,r:0.9});
+  scene.add(owl); addCol(x,z,0.86,y-1,y+7.5);
+  camSpheres.push({x,y:y+9.4,z,r:3.1});
 }
 
 /* ---------- particles: fireflies, falling leaves/petals, drifting spores ---------- */
@@ -1174,6 +1250,17 @@ function sfx(kind){
   else if(kind==='win'){[523,659,784,1046,1318,1568].forEach((f,i)=>tone(f,f,1.1,'triangle',0.14,i*0.16));}
   else if(kind==='gate'){tone(392,784,1.2,'sine',0.12);tone(587,1174,1.2,'sine',0.08,0.15);}
   else if(kind==='splash')tone(300,90,0.3,'sine',0.05);
+  else if(kind==='rustle'||kind==='wade'){
+    const dur=kind==='rustle'?0.22:0.34,buf=AC.createBuffer(1,AC.sampleRate*dur,AC.sampleRate),
+      ch=buf.getChannelData(0);
+    for(let i=0;i<ch.length;i++)ch[i]=(Math.random()*2-1)*(1-i/ch.length);
+    const src=AC.createBufferSource(); src.buffer=buf;
+    const bp=AC.createBiquadFilter(); bp.type='bandpass';
+    bp.frequency.value=kind==='rustle'?2600+Math.random()*1400:750+Math.random()*350; bp.Q.value=0.8;
+    const g=AC.createGain(); g.gain.setValueAtTime(kind==='rustle'?0.045:0.07,t);
+    g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+    src.connect(bp);bp.connect(g);g.connect(master);src.start();
+  }
 }
 function setMute(m){muted=m;$('mute').textContent=m?'✕':'♪';if(master)master.gain.value=m?0:0.9;}
 $('mute').onclick=()=>{initAudio();setMute(!muted);};
@@ -1221,8 +1308,8 @@ if(matchMedia('(pointer:coarse)').matches)document.body.classList.add('touch');
 }
 
 /* ---------- game state ---------- */
-const P={x:0,z:14,y:0,vy:0,face:Math.PI,speed:0,grounded:true,gliding:false,
-  hearts:3,invuln:0,runPh:0};
+const P={x:0,z:14,y:0,vx:0,vz:0,vy:0,face:Math.PI,speed:0,grounded:true,gliding:false,
+  hearts:3,invuln:0,runPh:0,inWater:0,stepAcc:0};
 P.y=groundH(P.x,P.z);
 let playing=false,won=false,elapsed=0,score=0,seedsGot=0,lanternsLit=0,gateOpen=false;
 let toastT=0,curZone='',wispTimer=6,shake=0;
@@ -1237,7 +1324,7 @@ function updateHUD(){
     :'✦ Collect light seeds & wake the five lanterns ✦';
 }
 function resetGame(){
-  P.x=0;P.z=14;P.y=groundH(0,14);P.vy=0;P.face=Math.PI;P.hearts=3;P.invuln=0;
+  P.x=0;P.z=14;P.y=groundH(0,14);P.vx=0;P.vz=0;P.vy=0;P.face=Math.PI;P.hearts=3;P.invuln=0;
   elapsed=0;score=0;seedsGot=0;lanternsLit=0;gateOpen=false;won=false;wispTimer=7;curZone='';
   seeds.forEach(s=>{s.taken=false;s.g.visible=true;});
   lanterns.forEach(l=>{l.lit=false;l.coreMat.emissive.set(0x11142c);l.coreMat.color.set(0x3a4066);
@@ -1265,12 +1352,12 @@ function hurtPlayer(fromX,fromZ){
   if(P.invuln>0||won)return;
   P.hearts--; P.invuln=1.6; shake=0.55; sfx('hurt');
   const dx=P.x-fromX,dz=P.z-fromZ,d=Math.hypot(dx,dz)||1;
-  P.x+=dx/d*3.2; P.z+=dz/d*3.2; P.vy=6.5;
+  P.vx=dx/d*10.5; P.vz=dz/d*10.5; P.vy=6.5; P.grounded=false;
   burst(P.x,P.y+1.2,P.z,0xff8fa8,20,5,0.8,0.4);
   updateHUD();
   if(P.hearts<=0){
     toast('The shadows tuck you in… try again, Pip 🌙',4);
-    setTimeout(()=>{if(playing&&!won){P.hearts=3;P.x=0;P.z=14;P.y=groundH(0,14);P.invuln=2.5;
+    setTimeout(()=>{if(playing&&!won){P.hearts=3;P.x=0;P.z=14;P.y=groundH(0,14);P.vx=0;P.vz=0;P.vy=0;P.invuln=2.5;
       score=Math.max(0,score-300);updateHUD();}},900);
   }else toast('Ouch! A Shadow Wisp nipped you!',2.2);
 }
@@ -1289,6 +1376,161 @@ function winGame(){
     [0xffd98a,0xffb8d4,0x8fffc9,0x9fd8ff,0xc792ff][i],40,8,1.4,0.5),i*260);
 }
 
+/* ---------- solid-body physics ----------
+   Pip is a capsule (radius PR, height PH). Every solid object pushes him
+   out and cancels the inward velocity (smooth wall-sliding); movement is
+   sub-stepped so even a sprint / knockback cannot tunnel through a stem.
+   Standable tops (rocks, logs, lantern base, mushroom caps, beams...)
+   become ground. Water slows + splashes. Steep slopes slide.          */
+const PR=0.52, PH=1.72;
+function segDist(px,pz,x1,z1,x2,z2){
+  const dx=x2-x1,dz=z2-z1,L2=dx*dx+dz*dz||1e-6;
+  const t=clamp(((px-x1)*dx+(pz-z1)*dz)/L2,0,1);
+  const cx=x1+dx*t,cz=z1+dz*t;
+  return {d:Math.hypot(px-cx,pz-cz),cx,cz};
+}
+function supportAt(x,z,feetY){
+  let sup=groundH(x,z);
+  for(const c of colliders){
+    if(!isFinite(c.top)||c.top>feetY+0.62||c.top<=sup)continue;
+    const dx=x-c.x,dz=z-c.z;
+    if(dx*dx+dz*dz<c.r*c.r*0.96)sup=c.top;
+  }
+  for(const c of segColliders){
+    if(!isFinite(c.top)||c.top>feetY+0.62||c.top<=sup)continue;
+    if(segDist(x,z,c.x1,c.z1,c.x2,c.z2).d<c.r*0.96)sup=c.top;
+  }
+  return sup;
+}
+function pushOut(cx,cz,minD){
+  let dx=P.x-cx,dz=P.z-cz,d=Math.hypot(dx,dz);
+  if(d>=minD)return false;
+  if(d<0.0001){dx=1;dz=0;d=1;}
+  const nx=dx/d,nz=dz/d;
+  P.x=cx+nx*minD; P.z=cz+nz*minD;
+  const vn=P.vx*nx+P.vz*nz;
+  if(vn<0){P.vx-=vn*nx;P.vz-=vn*nz;}       // slide along the surface
+  return true;
+}
+function resolveCollisions(){
+  for(let iter=0;iter<2;iter++){
+    for(const c of colliders){
+      if(P.y+PH<=c.y0+0.04||P.y>=c.y1-0.02)continue;          // body beside it?
+      if(isFinite(c.top)&&P.y>=c.top-0.62)continue;           // stepping / landing on top
+      pushOut(c.x,c.z,c.r+PR);
+    }
+    for(const c of segColliders){
+      if(P.y+PH<=c.y0+0.04||P.y>=c.y1-0.02)continue;
+      if(isFinite(c.top)&&P.y>=c.top-0.62)continue;
+      const q=segDist(P.x,P.z,c.x1,c.z1,c.x2,c.z2);
+      pushOut(q.cx,q.cz,c.r+PR);
+    }
+    /* Moon Gate portal disc: solid while closed (win triggers when open) */
+    if(!gateOpen){
+      const gy=groundH(gatePos.x,gatePos.z);
+      if(Math.abs(P.z-gatePos.z)<PR+0.12&&Math.abs(P.x-gatePos.x)<3.85&&
+         P.y+PH>gy+1.75&&P.y<gy+9.45){
+        P.z=gatePos.z+(P.z>=gatePos.z?PR+0.12:-(PR+0.12));
+        if((P.z>gatePos.z&&P.vz<0)||(P.z<gatePos.z&&P.vz>0))P.vz=0;
+      }
+    }
+    /* valley rim: soft boundary, slide along it */
+    const r=Math.hypot(P.x,P.z);
+    if(r>146){const nx=P.x/r,nz=P.z/r;P.x=nx*146;P.z=nz*146;
+      const vn=P.vx*nx+P.vz*nz; if(vn>0){P.vx-=vn*nx;P.vz-=vn*nz;}}
+  }
+}
+function headBump(){
+  if(P.vy<=0)return;
+  const head=P.y+PH;
+  for(const c of colliders){
+    if(c.y0<=P.y+0.3||head<c.y0||head>c.y0+0.85)continue;
+    if(Math.hypot(P.x-c.x,P.z-c.z)<c.r+PR*0.7){P.y=c.y0-PH;P.vy=0;return;}
+  }
+  for(const c of segColliders){
+    if(c.y0<=P.y+0.3||head<c.y0||head>c.y0+0.85)continue;
+    if(segDist(P.x,P.z,c.x1,c.z1,c.x2,c.z2).d<c.r+PR*0.7){P.y=c.y0-PH;P.vy=0;return;}
+  }
+}
+function waterAt(x,z){
+  for(const w of waterDiscs)if(Math.hypot(x-w.x,z-w.z)<w.r)return w;
+  return null;
+}
+function insideSolid(x,z,pad=0.4){
+  const gy=groundH(x,z);
+  for(const c of colliders)
+    if(gy+1.2>c.y0&&gy<c.y1&&Math.hypot(x-c.x,z-c.z)<c.r+pad)return true;
+  for(const c of segColliders)
+    if(gy+1.2>c.y0&&gy<c.y1&&segDist(x,z,c.x1,c.z1,c.x2,c.z2).d<c.r+pad)return true;
+  return false;
+}
+/* camera must never enter terrain, trunks, canopies or landmarks:
+   nearest hit distance along the ray from Pip's head to the camera */
+function cameraHitDist(ox,oy,oz,dx,dy,dz,maxD){
+  let hit=maxD;
+  for(let d=0.8;d<=maxD;d+=0.7){
+    const px=ox+dx*d,py=oy+dy*d,pz=oz+dz*d;
+    if(py<groundH(px,pz)+0.55){hit=Math.min(hit,Math.max(d-0.7,0.4));break;}
+    const w=waterAt(px,pz);
+    if(w&&py<w.y+0.4){hit=Math.min(hit,Math.max(d-0.7,0.4));break;}
+  }
+  const cyl=(cx,cz,r,y0,y1)=>{
+    const ex=ox-cx,ez=oz-cz,a=dx*dx+dz*dz;
+    if(a<1e-6)return;
+    const b=2*(ex*dx+ez*dz),cc=ex*ex+ez*ez-r*r,disc=b*b-4*a*cc;
+    if(disc<0)return;
+    let t=(-b-Math.sqrt(disc))/(2*a);
+    if(t<0)t=(-b+Math.sqrt(disc))/(2*a);   // origin inside: exit point
+    if(t<0||t>hit)return;
+    const py=oy+dy*t;
+    if(py>y0-0.35&&py<y1+0.35)hit=t;
+  };
+  for(const c of colliders)cyl(c.x,c.z,c.r+0.38,c.y0,c.y1);
+  for(const c of segColliders){
+    const L=Math.hypot(c.x2-c.x1,c.z2-c.z1),n=Math.max(1,Math.ceil(L/1.2));
+    for(let i=0;i<=n;i++)cyl(lerp(c.x1,c.x2,i/n),lerp(c.z1,c.z2,i/n),c.r+0.38,c.y0,c.y1);
+  }
+  for(const sp of camSpheres){
+    const ex=ox-sp.x,ey=oy-sp.y,ez=oz-sp.z;
+    const b=2*(ex*dx+ey*dy+ez*dz),cc=ex*ex+ey*ey+ez*ez-sp.r*sp.r,disc=b*b-4*cc;
+    if(disc<0)continue;
+    let t=(-b-Math.sqrt(disc))/2;
+    if(t<0)t=(-b+Math.sqrt(disc))/2;
+    if(t>=0&&t<hit)hit=t;
+  }
+  return hit;
+}
+let camDistSm=15, camDistOverride=0, freezeFlag=false;
+function placeCamera(dt,tx,ty,tz,desiredDist){
+  const cx=tx+Math.sin(camYaw)*Math.cos(camPitch)*desiredDist;
+  const cz=tz+Math.cos(camYaw)*Math.cos(camPitch)*desiredDist;
+  const cy=ty+2.2+Math.sin(camPitch)*desiredDist;
+  let dx=cx-tx,dy=cy-(ty+2.5),dz=cz-tz;
+  const L=Math.hypot(dx,dy,dz)||1; dx/=L;dy/=L;dz/=L;
+  const allowed=clamp(cameraHitDist(tx,ty+2.5,tz,dx,dy,dz,L)-0.35,2.1,L);
+  camDistSm=allowed<camDistSm
+    ? Math.min(camDistSm,Math.max(allowed,camDistSm-dt*46))   // pull in fast
+    : lerp(camDistSm,allowed,Math.min(1,dt*2.6));             // recover gently
+  camera.position.set(tx+dx*camDistSm,ty+2.5+dy*camDistSm,tz+dz*camDistSm);
+  const gy=groundH(camera.position.x,camera.position.z)+0.5;
+  if(camera.position.y<gy)camera.position.y=gy;
+}
+/* vegetation touch points: Pip + nearest wisps/creatures brushing past */
+function updateTouchPoints(){
+  touchUniform.value[0].set(P.x,P.y+0.8,P.z);
+  touchVelUniform.value.set(P.vx,P.vz);
+  const cand=[];
+  for(const w of wisps)if(w.active)cand.push([Math.hypot(w.x-P.x,w.z-P.z),w.x,w.y,w.z]);
+  for(const f of frogs)cand.push([Math.hypot(f.x-P.x,f.z-P.z),f.x,groundH(f.x,f.z)+0.4,f.z]);
+  for(const b of bunnies)cand.push([Math.hypot(b.x-P.x,b.z-P.z),b.x,groundH(b.x,b.z)+0.5,b.z]);
+  cand.sort((a,b)=>a[0]-b[0]);
+  for(let i=1;i<4;i++){
+    const c=cand[i-1];
+    if(c&&c[0]<26)touchUniform.value[i].set(c[1],c[2],c[3]);
+    else touchUniform.value[i].set(0,-99,0);
+  }
+}
+
 /* ---------- main loop ---------- */
 const clock=new THREE.Clock();
 let T=0,jumpHeld=false;
@@ -1304,45 +1546,68 @@ function updatePlayer(dt){
   if(joy.active){ix+=joy.x;iz+=joy.y;}
   const mag=Math.hypot(ix,iz);
   const sprint=keys.ShiftLeft||keys.ShiftRight;
-  const maxSp=sprint?16.5:10.5;
-  let mx=0,mz=0;
+  /* water: wading slows Pip, splashes, and resists sprinting */
+  const wdisc=waterAt(P.x,P.z);
+  const depth=wdisc?Math.max(0,wdisc.y-groundH(P.x,P.z)):0;
+  P.inWater=(wdisc&&P.y<wdisc.y+0.25)?depth:0;
+  const maxSp=(sprint?16.5:10.5)*(P.inWater>0.05?clamp(1-depth*0.42,0.42,0.85):1);
+  let dvx=0,dvz=0;
   if(mag>0.08){
     const n=Math.min(mag,1)/mag;
-    const sin=Math.sin(camYaw),cos=Math.cos(camYaw);
-    mx=(ix*cos-iz*sin)*n; mz=(-ix*sin-iz*cos)*n;
-    // note: camera looks along -sin/-cos; recompute cleanly below
     const fx=-Math.sin(camYaw),fz=-Math.cos(camYaw);
     const rx=Math.cos(camYaw),rz=-Math.sin(camYaw);
-    mx=fx*(-iz*n)+rx*(ix*n); mz=fz*(-iz*n)+rz*(ix*n);
+    const mx=fx*(-iz*n)+rx*(ix*n), mz=fz*(-iz*n)+rz*(ix*n);
     const targetFace=Math.atan2(mx,mz);
     let df=targetFace-P.face;
     while(df>Math.PI)df-=Math.PI*2; while(df<-Math.PI)df+=Math.PI*2;
     P.face+=df*Math.min(1,dt*11);
-    P.speed=lerp(P.speed,maxSp*Math.min(mag,1),Math.min(1,dt*7));
-  }else P.speed=lerp(P.speed,0,Math.min(1,dt*8));
-  P.x+=Math.sin(P.face)*P.speed*dt*(mag>0.08?1:0)+ (mag>0.08?0:Math.sin(P.face)*P.speed*dt);
-  P.z+=Math.cos(P.face)*P.speed*dt*(mag>0.08?1:0)+ (mag>0.08?0:Math.cos(P.face)*P.speed*dt);
-  // simpler & stable: move along input dir when pressing, decay slide otherwise
-  // (position already advanced above along facing)
-  const r=Math.hypot(P.x,P.z);
-  if(r>146){P.x*=146/r;P.z*=146/r;}
-  for(const c of colliders){
-    const dx=P.x-c.x,dz=P.z-c.z,d2=dx*dx+dz*dz,rr2=(c.r+0.55)*(c.r+0.55);
-    if(d2<rr2&&d2>0.0001){const d=Math.sqrt(d2);P.x=c.x+dx/d*(c.r+0.55);P.z=c.z+dz/d*(c.r+0.55);}
+    dvx=mx*maxSp*Math.min(mag,1); dvz=mz*maxSp*Math.min(mag,1);
   }
-  const gy=groundH(P.x,P.z);
+  /* velocity with ground grip / air control; knockback decays through it */
+  const grip=P.grounded?Math.min(1,dt*7.5):Math.min(1,dt*2.1);
+  P.vx=lerp(P.vx,dvx,grip); P.vz=lerp(P.vz,dvz,grip);
+  /* steep slopes: slide downhill, cannot stroll up a cliff face */
+  if(P.grounded){
+    const e=0.9,gx=(groundH(P.x+e,P.z)-groundH(P.x-e,P.z))/(2*e),
+          gz=(groundH(P.x,P.z+e)-groundH(P.x,P.z-e))/(2*e),gm=Math.hypot(gx,gz);
+    if(gm>1.05){const sl=(gm-1.05)*22*dt;P.vx-=gx/gm*sl;P.vz-=gz/gm*sl;}
+  }
+  P.speed=Math.hypot(P.vx,P.vz);
+  /* sub-stepped integration: max 0.16 m per step, collide every step */
+  const dist=P.speed*dt,steps=Math.max(1,Math.ceil(dist/0.16)),sdt=dt/steps;
+  for(let i=0;i<steps;i++){
+    P.x+=P.vx*sdt; P.z+=P.vz*sdt;
+    resolveCollisions();
+  }
+  P.speed=Math.hypot(P.vx,P.vz);
+  /* footstep feedback: grass rustle / water wade, by distance travelled */
+  if(P.grounded&&P.speed>2.2){
+    P.stepAcc+=dist;
+    if(P.stepAcc>1.9){P.stepAcc=0;
+      if(P.inWater>0.05){sfx('wade');
+        burst(P.x,(wdisc?wdisc.y:P.y)+0.12,P.z,0xbfeaff,9,2.2,0.65,0.3);}
+      else sfx('rustle');
+    }
+  }
   const wantJump=!!keys.Space;
   if(wantJump&&!jumpHeld&&P.grounded){P.vy=10.6;P.grounded=false;sfx('jump');
-    burst(P.x,gy+0.3,P.z,0xcfe8d8,8,2.6,0.55,0.3);}
+    burst(P.x,P.y+0.3,P.z,0xcfe8d8,8,2.6,0.55,0.3);}
   jumpHeld=wantJump;
   P.gliding=!P.grounded&&wantJump&&P.vy<1.5;
-  P.vy-= (P.gliding?7.5:27)*dt;
+  P.vy-=(P.gliding?7.5:27)*dt;
   if(P.gliding)P.vy=Math.max(P.vy,-3.1);
   P.y+=P.vy*dt;
-  if(P.y<=gy){
-    if(!P.grounded&&P.vy<-7)burst(P.x,gy+0.3,P.z,0xd8f0e0,12,3.4,0.6,0.32);
-    P.y=gy;P.vy=0;P.grounded=true;
-  }else if(P.y>gy+0.05)P.grounded=false;
+  headBump();
+  const sup=supportAt(P.x,P.z,P.y);
+  if(P.y<=sup){
+    if(!P.grounded&&P.vy<-7){
+      burst(P.x,sup+0.3,P.z,P.inWater>0.05?0xbfeaff:0xd8f0e0,14,3.4,0.65,0.32);
+      if(P.inWater>0.05)sfx('wade');
+    }
+    P.y=sup;P.vy=0;P.grounded=true;
+  }else if(P.grounded&&P.vy<=0&&P.y-sup<0.68){
+    P.y=sup;P.vy=0;                       // stick to ground downhill / step down
+  }else if(P.y>sup+0.05)P.grounded=false;
   if(P.invuln>0)P.invuln-=dt;
   // pose / animation
   P.runPh+=dt*(2+P.speed*1.15);
@@ -1440,7 +1705,20 @@ function updateWisps(dt){
     if(!w.active)continue;
     const dx=P.x-w.x,dz=P.z-w.z,d=Math.hypot(dx,dz)||1;
     if(w.stun>0)w.stun-=dt;
-    else if(d>1.15){w.x+=dx/d*w.speed*dt;w.z+=dz/d*w.speed*dt;}
+    else if(d>1.15){
+      let mvx=dx/d*w.speed,mvz=dz/d*w.speed;
+      const steps=Math.max(1,Math.ceil(w.speed*dt/0.18));
+      for(let i=0;i<steps;i++){
+        w.x+=mvx*dt/steps; w.z+=mvz*dt/steps;
+        for(const c of colliders){
+          if(w.y+0.8<=c.y0||w.y-0.8>=c.y1)continue;
+          const ox=w.x-c.x,oz=w.z-c.z,od=Math.hypot(ox,oz),minD=c.r+0.72;
+          if(od<minD&&od>0.0001){w.x=c.x+ox/od*minD;w.z=c.z+oz/od*minD;
+            const tx=-oz/od,tz=ox/od,sgn=(tx*dx+tz*dz)>=0?1:-1;   // slide around it
+            mvx+=tx*sgn*w.speed*0.9; mvz+=tz*sgn*w.speed*0.9;}
+        }
+      }
+    }
     const hoverY=groundH(w.x,w.z)+1.55+Math.sin(T*3.1+w.phase)*0.3;
     w.y=lerp(w.y,hoverY,Math.min(1,dt*4));
     w.g.position.set(w.x,w.y,w.z);
@@ -1490,6 +1768,7 @@ function updateCreatures(dt){
         c.fromX=c.x;c.fromZ=c.z;
         c.toX=clamp(c.x+Math.sin(a)*d,-140,140);
         c.toZ=clamp(c.z+Math.cos(a)*d,-138,132);
+        if(insideSolid(c.toX,c.toZ,0.45)){c.toX=c.x;c.toZ=c.z;}
         c.face=Math.atan2(c.toX-c.x,c.toZ-c.z);
         c.hop=0.0001;
       }
@@ -1592,12 +1871,14 @@ function animate(){
   hemi.intensity=0.9+drift*0.22+lanternsLit*0.04;
   dawnGlow.intensity=lanternsLit*26;
   pip.userData.lampLight.intensity=13+Math.sin(T*12.7)*1.6+Math.sin(T*29)*0.9;
-  if(playing&&!won){
+  if(playing&&!won&&!freezeFlag){
     elapsed+=dt;
     $('timeN').textContent=fmtTime(elapsed);
     if(toastT>0){toastT-=dt;if(toastT<=0)$('toast').style.opacity=0;}
     updatePlayer(dt);
     updateObjectives(dt);
+  }else if(freezeFlag){
+    pip.position.set(P.x,P.y,P.z); pip.rotation.y=P.face;
   }else{
     // menu / win: gentle idle pose
     pip.position.set(P.x,P.y+Math.sin(T*2.2)*0.07,P.z);
@@ -1611,14 +1892,12 @@ function animate(){
   updateParticles(dt);
   /* camera */
   if(playing||won){
-    const dist=P.gliding?17:15;
-    const cx=P.x+Math.sin(camYaw)*Math.cos(camPitch)*dist;
-    const cz=P.z+Math.cos(camYaw)*Math.cos(camPitch)*dist;
-    const cy=P.y+2.2+Math.sin(camPitch)*dist;
-    camera.position.lerp(new THREE.Vector3(cx,Math.max(cy,groundH(cx,cz)+1.6),cz),Math.min(1,dt*5.2));
+    const dist=camDistOverride||(P.gliding?17:15);
     camTarget.lerp(new THREE.Vector3(P.x,P.y+2.5,P.z),Math.min(1,dt*7));
+    placeCamera(dt,P.x,P.y,P.z,dist);
     if(shake>0){shake-=dt*1.6;
-      camera.position.x+=rr(-1,1)*shake*0.35;camera.position.y+=rr(-1,1)*shake*0.3;}
+      const sh=shake*Math.min(1,camDistSm/8);
+      camera.position.x+=rr(-1,1)*sh*0.3;camera.position.y+=rr(-1,1)*sh*0.26;}
     camera.lookAt(camTarget);
     camera.fov=lerp(camera.fov,(keys.ShiftLeft&&P.speed>12)?64:58,dt*4);
     camera.updateProjectionMatrix();
@@ -1626,9 +1905,11 @@ function animate(){
     moon.target.position.set(P.x,0,P.z);
   }else{
     const a=T*0.07;
-    camera.position.set(P.x+Math.sin(a)*17,P.y+6.4+Math.sin(T*0.23)*1.3,P.z+Math.cos(a)*17);
+    camYaw=a; camPitch=0.24+Math.sin(T*0.23)*0.05;
+    placeCamera(dt,P.x,P.y,P.z,17);
     camera.lookAt(P.x,P.y+2.3,P.z-6);
   }
+  updateTouchPoints();
   renderer.render(scene,camera);
 }
 resetGame();
@@ -1642,15 +1923,81 @@ if(shot){
   playing=true;document.body.classList.add('playing');$('menu').style.display='none';
   const spots={elder:[-4,-44,0.42],pond:[14,18,2.85],gate:[6,-112,0.1],
     blossom:[4,70,3.05],ruins:[46,-46,2.35],falls:[-80,-64,2.7],
-    grove:[-40,-20,2.5],marsh:[-58,34,2.4],crystal:[60,8,2.5],meadow:[0,20,0.15]};
-  const sp=spots[shot];
+    grove:[-40,-20,2.5],marsh:[-58,34,2.4],crystal:[60,8,2.5],meadow:[0,20,0.15],
+    grass:[1.5,19,0.35],solid:[-20,-62.5,0.0]};
+  let sp=spots[shot];
+  if(shot==='fern'){const t=treePts[12];sp=[t[0]+2.6,t[1]+2.6,0.6];}
   if(sp){P.x=sp[0];P.z=sp[1];P.y=groundH(P.x,P.z);P.face=sp[2]+Math.PI;camYaw=sp[2];
     pip.position.set(P.x,P.y,P.z);
     camera.position.set(P.x+Math.sin(camYaw)*13,P.y+6,P.z+Math.cos(camYaw)*13);
     camTarget.set(P.x,P.y+2,P.z);}
+  if(params.get('freeze')==='1')freezeFlag=true;
+  if(params.get('dist')){camDistOverride=parseFloat(params.get('dist'));camDistSm=camDistOverride;}
+  if(params.get('pitch'))camPitch=parseFloat(params.get('pitch'));
   if(params.get('lit')==='1'){lanterns.forEach(l=>{if(!l.lit){l.lit=true;lanternsLit++;
     l.coreMat.color.set(0xffc46b);l.coreMat.emissive.set(0xff9d2e);l.coreMat.emissiveIntensity=2.6;
     l.ring.visible=false;}});updateHUD();}
+}
+if(params.get('selftest')==='1'){
+  const out=[];const ok=(name,cond,info='')=>out.push((cond?'PASS':'FAIL')+' '+name+' '+info);
+  playing=true;
+  /* 1. sprint head-on into a tree trunk for 3 s: must stop at the bark */
+  const tree=colliders.find(c=>c.r>0.7&&c.r<1.8&&Math.hypot(c.x,c.z)>40&&c.y1-c.y0>4);
+  P.x=tree.x;P.z=tree.z+tree.r+7;P.y=groundH(P.x,P.z);P.vx=0;P.vz=0;P.grounded=true;
+  camYaw=0;keys.KeyW=true;keys.ShiftLeft=true;         // W with camYaw 0 = -z, into trunk
+  for(let i=0;i<180;i++)updatePlayer(1/60);
+  keys.KeyW=false;keys.ShiftLeft=false;
+  const dTree=Math.hypot(P.x-tree.x,P.z-tree.z);
+  ok('tree-trunk-solid',dTree>=tree.r+PR-0.03,'dist='+dTree.toFixed(2)+' need>='+(tree.r+PR).toFixed(2));
+  /* 2. knockback-speed dash at a lantern pillar */
+  const lant=lanterns[0];
+  P.x=lant.x;P.z=lant.z+6;P.y=groundH(P.x,P.z);P.vx=0;P.grounded=true;camYaw=0;
+  for(let i=0;i<90;i++){P.vz=-26;updatePlayer(1/60);}   // sustained 26 m/s ram
+  const dLant=Math.hypot(P.x-lant.x,P.z-lant.z);
+  ok('knockback-no-tunnel',dLant>=1.32+PR-0.03&&dLant<2.6,'dist='+dLant.toFixed(2));
+  /* 3. fall onto a big rock: land on its top, not inside it */
+  const rock=colliders.filter(c=>isFinite(c.top)&&c.r>1.4&&c.top-groundH(c.x,c.z)>1.2)[0];
+  P.x=rock.x;P.z=rock.z;P.y=rock.top+3;P.vx=0;P.vz=0;P.vy=0;P.grounded=false;
+  for(let i=0;i<150;i++)updatePlayer(1/60);
+  ok('stand-on-rock',Math.abs(P.y-rock.top)<0.05&&P.grounded,'y='+P.y.toFixed(2)+' top='+rock.top.toFixed(2));
+  /* 4. walk onto a fallen log segment */
+  const log=segColliders.find(c=>isFinite(c.top)&&c.top-groundH((c.x1+c.x2)/2,(c.z1+c.z2)/2)<1.2);
+  const lx=(log.x1+log.x2)/2,lz=(log.z1+log.z2)/2;
+  P.x=lx;P.z=lz;P.y=log.top+2.5;P.vx=0;P.vz=0;P.vy=0;P.grounded=false;
+  for(let i=0;i<150;i++)updatePlayer(1/60);
+  ok('stand-on-log',Math.abs(P.y-log.top)<0.05,'y='+P.y.toFixed(2)+' top='+log.top.toFixed(2));
+  /* 5. torii post is solid */
+  const torii=colliders.find(c=>Math.abs(c.r-0.55)<0.01&&c.y1-c.y0>6);
+  P.x=torii.x;P.z=torii.z+5;P.y=groundH(P.x,P.z);P.vx=0;P.vz=0;P.grounded=true;camYaw=0;keys.KeyW=true;
+  for(let i=0;i<150;i++)updatePlayer(1/60);
+  keys.KeyW=false;
+  ok('torii-post-solid',Math.hypot(P.x-torii.x,P.z-torii.z)>=0.55+PR-0.03,
+     'dist='+Math.hypot(P.x-torii.x,P.z-torii.z).toFixed(2));
+  /* 6. closed Moon Gate disc blocks */
+  gateOpen=false;
+  P.x=0;P.z=-124;P.y=groundH(0,-130)+3;P.vx=0;P.vz=-14;P.vy=2;P.grounded=false;
+  for(let i=0;i<60;i++){P.y=groundH(0,-130)+3;P.vz=-14;updatePlayer(1/60);}
+  ok('gate-disc-solid',P.z>-132&&P.z<-130.4,'z='+P.z.toFixed(2));
+  /* 7. pond wading registers depth */
+  P.x=26;P.z=30;P.y=groundH(26,30);P.vx=0;P.vz=0;P.grounded=true;
+  updatePlayer(1/60);
+  ok('pond-wading',P.inWater>0.3,'depth='+P.inWater.toFixed(2));
+  /* 8. camera ray through Elder Tree trunk is blocked well before 15 m */
+  const ey=groundH(-20,-72);
+  const hit=cameraHitDist(-20,ey+3,-58,0,0.06,-0.998,20);
+  ok('camera-blocked-by-elder',hit<9.5,'hit='+hit.toFixed(2));
+  /* 9. camera ray over open meadow is clear */
+  const hit2=cameraHitDist(0,groundH(0,14)+3,14,0,0.25,0.97,15);
+  ok('camera-clear-meadow',hit2>12,'hit='+hit2.toFixed(2));
+  /* 10. touch points track Pip for grass bending */
+  P.x=3;P.z=19;P.y=groundH(3,19);P.vx=4;P.vz=-6;updateTouchPoints();
+  ok('touch-point',Math.abs(touchUniform.value[0].x-3)<0.01&&touchVelUniform.value.y===-6);
+  ok('collider-count',colliders.length>700&&segColliders.length>40,
+     'cyl='+colliders.length+' seg='+segColliders.length+' camSph='+camSpheres.length+' water='+waterDiscs.length);
+  document.title='SELFTEST '+out.filter(l=>l.startsWith('PASS')).length+'/'+out.length;
+  const div=document.createElement('div');div.id='selftest';
+  div.textContent=out.join(' | ');document.body.appendChild(div);
+  console.log(out.join('\n'));
 }
 animate();
 </script></body></html>
